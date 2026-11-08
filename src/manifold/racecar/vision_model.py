@@ -1,17 +1,19 @@
 import json
 import os
 from pathlib import Path
+from typing import Any
 
-import matplotlib.pyplot as plt
 import numpy as np
 import onnx
 import torch
 import torch.nn as nn
 import torch.onnx
+import torchvision
 from matplotlib.figure import Figure
 from PIL import Image
 from sklearn.decomposition import PCA
 from torch.utils.data import DataLoader, Dataset
+from torch.utils.tensorboard import SummaryWriter
 from tqdm.notebook import tqdm
 
 
@@ -334,6 +336,191 @@ def load_checkpoint(
     return epoch, history
 
 
+def train_epoch(
+    model: torch.nn.Module,
+    dataloader: DataLoader,
+    optimizer: torch.optim.Optimizer,
+    device: torch.device,
+    current_epoch: int,
+) -> tuple[float, float, float, float]:
+    """Führt genau eine Trainingsepoche aus und gibt die Durchschnitts-Losses zurück."""
+    model.train()
+    train_loss_sum: float = 0.0
+    recon_loss_sum: float = 0.0
+    kl_loss_sum: float = 0.0
+    grad_norm_sum: float = 0.0
+
+    pbar = tqdm(dataloader, desc=f"Epoch {current_epoch} [Train]")
+
+    for batch_images in pbar:
+        batch_images = batch_images.to(device)
+        optimizer.zero_grad()
+
+        reconstruction, mu, logvar = model(batch_images)
+
+        loss, recon, kl = vae_loss_function_bce(reconstruction, batch_images, mu, logvar)
+
+        loss.backward()
+
+        # Gradient tracken
+        if hasattr(model, "fc_mu") and model.fc_mu.weight.grad is not None:
+            grad_norm_sum += float(torch.norm(model.fc_mu.weight.grad).item())
+
+        optimizer.step()
+
+        train_loss_sum += float(loss.item())
+        recon_loss_sum += float(recon.item())
+        kl_loss_sum += float(kl.item())
+        pbar.set_postfix({"Loss": f"{loss.item():.2f}"})
+
+    num_batches: int = len(dataloader)
+    return (
+        train_loss_sum / num_batches,
+        recon_loss_sum / num_batches,
+        kl_loss_sum / num_batches,
+        grad_norm_sum / num_batches,
+    )
+
+
+def validate_epoch(
+    model: torch.nn.Module,
+    dataloader: DataLoader,
+    device: torch.device,
+) -> float:
+    """Führt die Validierung aus und gibt den Val-Loss zurück."""
+    model.eval()
+    val_loss_sum: float = 0.0
+
+    with torch.no_grad():
+        for batch_images in dataloader:
+            batch_images = batch_images.to(device)
+            reconstruction, mu, logvar = model(batch_images)
+
+            loss, _, _ = vae_loss_function_bce(reconstruction, batch_images, mu, logvar)
+
+            val_loss_sum += float(loss.item())
+
+    return val_loss_sum / len(dataloader)
+
+
+def extract_react_metrics(
+    model: torch.nn.Module, fixed_test_image: torch.Tensor
+) -> tuple[np.ndarray, float]:
+    """Rekonstruiert das Testbild und misst die aktuelle Gewichtsnorm für das Frontend."""
+    model.eval()
+    with torch.no_grad():
+        fixed_recon: torch.Tensor = model(fixed_test_image)[0]
+        img_np: np.ndarray = fixed_recon.squeeze(0).cpu().permute(1, 2, 0).numpy()
+        img_uint8: np.ndarray = (img_np * 255.0).astype(np.uint8)
+
+        weight_norm: float = 0.0
+        if hasattr(model, "fc_mu"):
+            weight_norm = float(torch.norm(model.fc_mu.weight.data).item())
+
+    return img_uint8, weight_norm
+
+
+def export_react_history(
+    history: dict[str, list[Any]], fixed_test_image: torch.Tensor, filepath: str
+) -> None:
+    """Speichert die gesammelte Historie als komprimiertes Numpy-Archiv."""
+    np.savez_compressed(
+        filepath,
+        images=np.array(history["reconstructions"]),
+        weight_norms=np.array(history["weight_norm"]),
+        grad_norms=np.array(history["grad_norm"]),
+        train_loss=np.array(history["train_loss"]),
+        recon_loss=np.array(history["recon_loss"]),
+        kl_loss=np.array(history["kl_loss"]),
+        val_loss=np.array(history["val_loss"]),
+        original_image=(fixed_test_image.squeeze(0).cpu().permute(1, 2, 0).numpy() * 255).astype(
+            np.uint8
+        ),
+    )
+    print(f"Export für React erfolgreich gespeichert: {os.path.basename(filepath)}")
+
+
+def train_world_model(
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    device: torch.device,
+    writer: SummaryWriter,
+    history: dict[str, list[Any]],
+    epochs_to_run: int = 10,
+    save_dir: str = "/content",
+) -> dict[str, list[Any]]:
+    """Hauptschleife für das Training des VAE World Models."""
+
+    checkpoint_path: str = os.path.join(save_dir, "vae_checkpoint.pth")
+    best_model_path: str = os.path.join(save_dir, "vae_best.pth")
+    react_export_path: str = os.path.join(save_dir, "react_vae_evolution.npz")
+
+    start_epoch: int = len(history["train_loss"])
+
+    fixed_batch = next(iter(val_loader))
+    fixed_test_image: torch.Tensor = fixed_batch[0].unsqueeze(0).to(device)
+
+    best_val_loss: float = float("inf")
+    if len(history["val_loss"]) > 0:
+        best_val_loss = min(history["val_loss"])
+
+    try:
+        for epoch_offset in range(epochs_to_run):
+            current_epoch: int = start_epoch + epoch_offset + 1
+
+            train_loss, recon_loss, kl_loss, grad_norm = train_epoch(
+                model, train_loader, optimizer, device, current_epoch
+            )
+
+            img_uint8, weight_norm = extract_react_metrics(model, fixed_test_image)
+
+            val_loss = validate_epoch(model, val_loader, device)
+
+            history["train_loss"].append(train_loss)
+            history["recon_loss"].append(recon_loss)
+            history["kl_loss"].append(kl_loss)
+            history["grad_norm"].append(grad_norm)
+            history["val_loss"].append(val_loss)
+            history["reconstructions"].append(img_uint8)
+            history["weight_norm"].append(weight_norm)
+
+            writer.add_scalar("Loss/Train", train_loss, current_epoch)
+            writer.add_scalar("Loss/Validation", val_loss, current_epoch)
+            writer.add_scalar("ELBO/Reconstruction_BCE", recon_loss, current_epoch)
+            writer.add_scalar("ELBO/KL_Divergence", kl_loss, current_epoch)
+            writer.add_scalar("Norm/Gradient", grad_norm, current_epoch)
+            writer.add_scalar("Norm/Weight", weight_norm, current_epoch)
+
+            if current_epoch % 2 == 0:
+                with torch.no_grad():
+                    comparison = torchvision.utils.make_grid(
+                        [fixed_test_image.squeeze(0), model(fixed_test_image)[0].squeeze(0)]
+                    )
+                    writer.add_image("Original vs. VAE", comparison, current_epoch)
+
+            save_checkpoint(model, optimizer, current_epoch, history, checkpoint_path)
+
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                save_checkpoint(model, optimizer, current_epoch, history, best_model_path)
+                print(f"🌟 Neues bestes Modell in Epoche {current_epoch} gespeichert!")
+
+            export_react_history(history, fixed_test_image, react_export_path)
+
+            writer.flush()
+
+    except KeyboardInterrupt:
+        print(f"\n⏸️ Training manuell in Epoche {current_epoch} pausiert!")
+        print("Speichere den aktuellen Stand und beende den Prozess sicher...")
+
+    save_checkpoint(model, optimizer, current_epoch, history, checkpoint_path)
+    export_react_history(history, fixed_test_image, react_export_path)
+
+    return history
+
+
 def plot_latent_walk(
     model: torch.nn.Module, dataloader: DataLoader, device: torch.device, steps: int = 8
 ) -> Figure:
@@ -416,7 +603,7 @@ def visualize_reconstructions(
 
     # 5. Plotten
     fig = Figure(figsize=(6, 2 * num_images))
-    axes = plt.subplots(nrows=num_images, ncols=2)
+    axes = fig.subplots(nrows=num_images, ncols=2)
     fig.suptitle("Links: Original | Rechts: VAE Rekonstruktion", fontsize=14)
 
     for i in range(num_images):
@@ -554,7 +741,7 @@ def export_web_assets(
     dataloader: DataLoader,
     device: torch.device,
     latent_dim: int,
-    out_dir: str = "export",
+    out_dir: str = "/content/export",
     img_size: int = 64,
     img_channels: int = 3,
     n_pca_components: int = 2,
