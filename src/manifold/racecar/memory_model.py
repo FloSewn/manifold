@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.onnx
 from matplotlib.figure import Figure
-from PIL import Image
+from PIL import Image, ImageDraw
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard import SummaryWriter
 from tqdm.auto import tqdm
@@ -872,32 +872,91 @@ class DreamExplorer:
         self.dataset = dataset
         self.device = device
 
+    @staticmethod
+    def _extract_car_center(frame_uint8: np.ndarray, scale: float) -> tuple[float, float] | None:
+        """Finds the centroid (x, y) of the red car pixels in a 64x64 frame."""
+        red_mask = (
+            (frame_uint8[:, :, 0] > 180) & (frame_uint8[:, :, 1] < 80) & (frame_uint8[:, :, 2] < 80)
+        )
+        ys, xs = np.where(red_mask)
+        if len(xs) == 0:
+            return None
+        return float(xs.mean() + 0.5) * scale, float(ys.mean() + 0.5) * scale
+
+    @staticmethod
+    def _draw_trajectory(
+        pil_img: Image.Image,
+        points: list[tuple[float, float] | None],
+        color_rgb: tuple[int, int, int],
+    ) -> Image.Image:
+        """Draws a fading trajectory line with start marker and intermediate waypoints."""
+        valid_pts = [p for p in points if p is not None]
+        if len(valid_pts) < 2:
+            return pil_img
+
+        overlay = Image.new("RGBA", pil_img.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        r, g, b = color_rgb
+
+        # Draw fading path segments from t=0 to t=horizon_step
+        for i in range(1, len(valid_pts)):
+            alpha = int(60 + 195 * (i / (len(valid_pts) - 1)))
+            draw.line([valid_pts[i - 1], valid_pts[i]], fill=(r, g, b, alpha), width=3)
+            px, py = valid_pts[i]
+            draw.ellipse([px - 2.5, py - 2.5, px + 2.5, py + 2.5], fill=(r, g, b, alpha))
+
+        # Mark initial position (t=0) with a hollow ring
+        sx, sy = valid_pts[0]
+        draw.ellipse(
+            [sx - 5, sy - 5, sx + 5, sy + 5],
+            outline=(r, g, b, 220),
+            fill=(255, 255, 255, 180),
+            width=2,
+        )
+
+        combined = Image.alpha_composite(pil_img.convert("RGBA"), overlay)
+        return combined.convert("RGB")
+
     def render_step(
         self,
         seq_idx: int,
         horizon_step: int,
         temperature: float = 0.2,
         img_size: int = 256,
+        show_trajectory: bool = True,
     ) -> tuple[Image.Image, Image.Image]:
-        """Returns (ground_truth_pil, dreamed_pil) at step `horizon_step` for sequence `seq_idx`."""
+        """
+        Returns (ground_truth_pil, dreamed_pil) at step `horizon_step` for sequence `seq_idx`,
+        optionally overlaid with the car's trajectory from t=0 to t=horizon_step.
+        """
         inputs, targets = self.dataset[seq_idx]
         max_h = inputs.size(0) - 1
         step = max(1, min(horizon_step, max_h))
 
         z_seed = inputs[0, : self.rnn.z_dim].unsqueeze(0).to(self.device)
         actions = inputs[:step, self.rnn.z_dim :].unsqueeze(0).to(self.device)
-        real_z = targets[step - 1].unsqueeze(0).to(self.device)
 
+        # Full latent sequences from t=0 to t=step (length: step + 1)
+        real_seq_zs = torch.cat([z_seed, targets[:step].to(self.device)], dim=0)
         dreamed_zs = dream_rollout(self.rnn, z_seed, actions, temperature=temperature)
-        dream_z = dreamed_zs[-1].unsqueeze(0)
+        dream_seq_zs = torch.cat([z_seed, dreamed_zs], dim=0)
 
         with torch.no_grad():
-            real_tensor = self.vae.decode(real_z)  # type: ignore[operator]
-            dream_tensor = self.vae.decode(dream_z)  # type: ignore[operator]
+            real_frames = self.vae.decode(real_seq_zs).cpu().permute(0, 2, 3, 1).numpy()  # type: ignore[operator]
+            dream_frames = self.vae.decode(dream_seq_zs).cpu().permute(0, 2, 3, 1).numpy()  # type: ignore[operator]
 
-        def to_pil(tensor: torch.Tensor) -> Image.Image:
-            arr = tensor.squeeze(0).cpu().permute(1, 2, 0).numpy()
-            uint8 = (np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
-            return Image.fromarray(uint8).resize((img_size, img_size), Image.NEAREST)
+        real_uint8 = (np.clip(real_frames, 0.0, 1.0) * 255.0).astype(np.uint8)
+        dream_uint8 = (np.clip(dream_frames, 0.0, 1.0) * 255.0).astype(np.uint8)
 
-        return to_pil(real_tensor), to_pil(dream_tensor)
+        real_pil = Image.fromarray(real_uint8[-1]).resize((img_size, img_size), Image.NEAREST)
+        dream_pil = Image.fromarray(dream_uint8[-1]).resize((img_size, img_size), Image.NEAREST)
+
+        if show_trajectory:
+            scale = img_size / 64.0
+            real_pts = [self._extract_car_center(f, scale) for f in real_uint8]
+            dream_pts = [self._extract_car_center(f, scale) for f in dream_uint8]
+
+            real_pil = self._draw_trajectory(real_pil, real_pts, color_rgb=(37, 99, 235))
+            dream_pil = self._draw_trajectory(dream_pil, dream_pts, color_rgb=(124, 58, 237))
+
+        return real_pil, dream_pil
