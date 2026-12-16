@@ -180,6 +180,21 @@ def mdn_loss_function(
     return -torch.mean(log_sum)
 
 
+def _default_mdn_history() -> dict[str, list[Any]]:
+    """Returns a fresh, complete history dictionary with all tracked metric keys."""
+    return {
+        "train_loss": [],
+        "val_loss": [],
+        "max_pi": [],
+        "sigma": [],
+        "grad_norm": [],
+        "weight_norm": [],
+        "step1_mse": [],
+        "horizon_mse": [],
+        "dream_rollouts": [],
+    }
+
+
 def save_mdnrnn_checkpoint(
     model: MDNRNN,
     optimizer: torch.optim.Optimizer,
@@ -213,15 +228,9 @@ def load_mdnrnn_checkpoint(
     - `freeze=True`: Sets eval mode and disables gradients (for Controller training / inference).
     - `freeze=False`: Restores optimizer state to seamlessly resume training.
     """
-    empty_history: dict[str, list[Any]] = {
-        "train_loss": [],
-        "val_loss": [],
-        "max_pi": [],
-        "sigma": [],
-    }
     if not os.path.exists(filepath):
         print(f"⚠️ No checkpoint found at {filepath}. Starting fresh from epoch 0.")
-        return 0, empty_history
+        return 0, _default_mdn_history()
 
     # weights_only=False is required because the checkpoint dictionary stores history lists
     checkpoint = torch.load(filepath, map_location=device, weights_only=False)
@@ -231,7 +240,9 @@ def load_mdnrnn_checkpoint(
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
 
     epoch = checkpoint.get("epoch", 0)
-    history = checkpoint.get("history", empty_history)
+    history = checkpoint.get("history", _default_mdn_history())
+    for key, default_val in _default_mdn_history().items():
+        history.setdefault(key, default_val)
 
     if freeze:
         model.eval()
@@ -269,15 +280,18 @@ def train_mdnrnn_epoch(
         inputs = inputs.to(device)
         targets = targets.to(device)
 
+        # Split combined input tensor back into latent vectors z_t and actions a_t
         z_in = inputs[:, :, : model.z_dim]
         a_in = inputs[:, :, model.z_dim :]
 
         optimizer.zero_grad()
+
+        # Forward pass (initial LSTM hidden state defaults to zeros when None)
         pi, mu, sigma, _ = model(z_in, a_in)
         loss = mdn_loss_function(pi, mu, sigma, targets)
         loss.backward()
 
-        # Gradient clipping for RNN stability
+        # Gradient clipping prevents exploding gradients in recurrent networks
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
@@ -289,6 +303,7 @@ def train_mdnrnn_epoch(
             global_step = (current_epoch - 1) * num_batches + batch_idx
             writer.add_scalar("Batch/Train_NLL", loss_val, global_step)
 
+        # Track diagnostic metrics without affecting the computation graph
         with torch.no_grad():
             max_pi_vals, _ = torch.max(pi, dim=-1)
             max_pi_sum += float(max_pi_vals.mean().item())
@@ -321,6 +336,64 @@ def validate_mdnrnn_epoch(
     return val_loss_sum / len(dataloader)
 
 
+def extract_mdn_react_metrics(
+    model: MDNRNN,
+    vae: nn.Module,
+    fixed_z_seed: torch.Tensor,
+    fixed_actions: torch.Tensor,
+    fixed_real_zs: torch.Tensor,
+) -> tuple[np.ndarray, float, float, float]:
+    """
+    Evaluates a fixed validation sequence at the end of an epoch:
+    - Generates an 8-step closed-loop dream rollout decoded to uint8 images (H, 64, 64, 3).
+    - Computes 1-step and multi-step latent MSE drift.
+    - Measures bottleneck weight norm on `fc_mu`.
+    """
+    model.eval()
+    vae.eval()
+    with torch.no_grad():
+        dreamed_zs = dream_rollout(model, fixed_z_seed, fixed_actions, temperature=0.0)
+
+        step1_mse = float(F.mse_loss(dreamed_zs[0], fixed_real_zs[0]).item())
+        horizon_mse = float(F.mse_loss(dreamed_zs, fixed_real_zs).item())
+
+        dream_imgs = vae.decode(dreamed_zs)  # type: ignore[operator]
+        imgs_np = dream_imgs.cpu().permute(0, 2, 3, 1).numpy()
+        imgs_uint8 = (imgs_np * 255.0).astype(np.uint8)
+
+        weight_norm = float(torch.norm(model.fc_mu.weight.data).item())
+
+    return imgs_uint8, step1_mse, horizon_mse, weight_norm
+
+
+def export_mdn_react_history(
+    history: dict[str, list[Any]],
+    vae: nn.Module,
+    fixed_real_zs: torch.Tensor,
+    filepath: str,
+) -> None:
+    """Saves MDN-RNN training evolution as a compressed .npz archive for React."""
+    vae.eval()
+    with torch.no_grad():
+        real_imgs = vae.decode(fixed_real_zs).cpu().permute(0, 2, 3, 1).numpy()  # type: ignore[operator]
+        real_uint8 = (real_imgs * 255.0).astype(np.uint8)
+
+    np.savez_compressed(
+        filepath,
+        dream_rollouts=np.array(history["dream_rollouts"]),  # (Epochs, Horizon, 64, 64, 3)
+        real_rollout=real_uint8,  # (Horizon, 64, 64, 3)
+        train_loss=np.array(history["train_loss"]),
+        val_loss=np.array(history["val_loss"]),
+        step1_mse=np.array(history["step1_mse"]),
+        horizon_mse=np.array(history["horizon_mse"]),
+        max_pi=np.array(history["max_pi"]),
+        sigma=np.array(history["sigma"]),
+        grad_norms=np.array(history["grad_norm"]),
+        weight_norms=np.array(history["weight_norm"]),
+    )
+    print(f"React evolution archive saved: {os.path.basename(filepath)}")
+
+
 def train_memory_model(
     model: MDNRNN,
     optimizer: torch.optim.Optimizer,
@@ -340,11 +413,10 @@ def train_memory_model(
     KeyboardInterrupt handling, and optional React evolution export (`react_mdn_evolution.npz`).
     """
     os.makedirs(save_dir, exist_ok=True)
-    start_epoch = len(history["train_loss"])
+    for key, default_val in _default_mdn_history().items():
+        history.setdefault(key, default_val)
 
-    # Ensure new diagnostic keys exist in history (even when resuming old checkpoints)
-    for key in ["dream_rollouts", "step1_mse", "horizon_mse", "weight_norm"]:
-        history.setdefault(key, [])
+    start_epoch = len(history["train_loss"])
 
     # Prepare fixed validation sequence for tracking epoch-by-epoch dream evolution
     track_evolution = vae is not None and val_dataset is not None
@@ -700,64 +772,6 @@ def export_mdnrnn_assets(
         json.dump(meta, f)
 
     print("✅ Export complete! mdnrnn.onnx and mdnrnn_meta.json are ready for React.")
-
-
-def extract_mdn_react_metrics(
-    model: MDNRNN,
-    vae: nn.Module,
-    fixed_z_seed: torch.Tensor,
-    fixed_actions: torch.Tensor,
-    fixed_real_zs: torch.Tensor,
-) -> tuple[np.ndarray, float, float, float]:
-    """
-    Evaluates a fixed validation sequence at the end of an epoch:
-    - Generates an 8-step closed-loop dream rollout decoded to uint8 images (H, 64, 64, 3).
-    - Computes 1-step and multi-step latent MSE drift.
-    - Measures bottleneck weight norm on `fc_mu`.
-    """
-    model.eval()
-    vae.eval()
-    with torch.no_grad():
-        dreamed_zs = dream_rollout(model, fixed_z_seed, fixed_actions, temperature=0.0)
-
-        step1_mse = float(F.mse_loss(dreamed_zs[0], fixed_real_zs[0]).item())
-        horizon_mse = float(F.mse_loss(dreamed_zs, fixed_real_zs).item())
-
-        dream_imgs = vae.decode(dreamed_zs)  # type: ignore[operator]
-        imgs_np = dream_imgs.cpu().permute(0, 2, 3, 1).numpy()
-        imgs_uint8 = (imgs_np * 255.0).astype(np.uint8)
-
-        weight_norm = float(torch.norm(model.fc_mu.weight.data).item())
-
-    return imgs_uint8, step1_mse, horizon_mse, weight_norm
-
-
-def export_mdn_react_history(
-    history: dict[str, list[Any]],
-    vae: nn.Module,
-    fixed_real_zs: torch.Tensor,
-    filepath: str,
-) -> None:
-    """Saves MDN-RNN training evolution as a compressed .npz archive for React."""
-    vae.eval()
-    with torch.no_grad():
-        real_imgs = vae.decode(fixed_real_zs).cpu().permute(0, 2, 3, 1).numpy()  # type: ignore[operator]
-        real_uint8 = (real_imgs * 255.0).astype(np.uint8)
-
-    np.savez_compressed(
-        filepath,
-        dream_rollouts=np.array(history["dream_rollouts"]),  # (Epochs, Horizon, 64, 64, 3)
-        real_rollout=real_uint8,  # (Horizon, 64, 64, 3)
-        train_loss=np.array(history["train_loss"]),
-        val_loss=np.array(history["val_loss"]),
-        step1_mse=np.array(history["step1_mse"]),
-        horizon_mse=np.array(history["horizon_mse"]),
-        max_pi=np.array(history["max_pi"]),
-        sigma=np.array(history["sigma"]),
-        grad_norms=np.array(history["grad_norm"]),
-        weight_norms=np.array(history["weight_norm"]),
-    )
-    print(f"React evolution archive saved: {os.path.basename(filepath)}")
 
 
 def plot_mdn_diagnostics(
