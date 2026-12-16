@@ -252,48 +252,48 @@ def train_mdnrnn_epoch(
     dataloader: DataLoader,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
-    current_epoch: int,
+    writer: SummaryWriter | None = None,
+    current_epoch: int | None = None,
 ) -> tuple[float, float, float]:
-    """Executes one full training epoch and returns average NLL loss,
-    max component confidence, and mean sigma."""
+    """
+    Executes one training epoch and returns average NLL loss, max pi, and mean sigma.
+    Optionally logs batch-level NLL loss to TensorBoard if `writer` and `current_epoch` are passed.
+    """
     model.train()
     loss_sum = 0.0
     max_pi_sum = 0.0
     sigma_sum = 0.0
+    num_batches = len(dataloader)
 
-    pbar = tqdm(dataloader, desc=f"Epoch {current_epoch} [MDN-Train]")
-    for batch_inputs, batch_targets in pbar:
-        batch_inputs = batch_inputs.to(device)
-        batch_targets = batch_targets.to(device)
+    for batch_idx, (inputs, targets) in enumerate(dataloader):
+        inputs = inputs.to(device)
+        targets = targets.to(device)
 
-        # Split combined input tensor back into latent vectors z_t and actions a_t
-        z_input = batch_inputs[:, :, : model.z_dim]
-        action_input = batch_inputs[:, :, model.z_dim :]
+        z_in = inputs[:, :, : model.z_dim]
+        a_in = inputs[:, :, model.z_dim :]
 
         optimizer.zero_grad()
-
-        # Forward pass (initial LSTM hidden state defaults to zeros when None)
-        pi, mu, sigma, _ = model(z_input, action_input)
-        loss = mdn_loss_function(pi, mu, sigma, batch_targets)
-
-        # Backpropagation + gradient clipping (prevents exploding gradients in recurrent networks)
+        pi, mu, sigma, _ = model(z_in, a_in)
+        loss = mdn_loss_function(pi, mu, sigma, targets)
         loss.backward()
+
+        # Gradient clipping for RNN stability
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
-        # Track diagnostic metrics without affecting the computation graph
+        loss_val = float(loss.item())
+        loss_sum += loss_val
+
+        # Batch-level TensorBoard logging (consistent with vision_model.py)
+        if writer is not None and current_epoch is not None:
+            global_step = (current_epoch - 1) * num_batches + batch_idx
+            writer.add_scalar("Batch/Train_NLL", loss_val, global_step)
+
         with torch.no_grad():
-            # Highest component probability per step (measures mode collapse vs.
-            # confident specialization)
             max_pi_vals, _ = torch.max(pi, dim=-1)
             max_pi_sum += float(max_pi_vals.mean().item())
-            # Average predicted standard deviation (measures epistemic/aleatoric uncertainty)
             sigma_sum += float(sigma.mean().item())
 
-        loss_sum += float(loss.item())
-        pbar.set_postfix({"Loss": f"{loss.item():.4f}"})
-
-    num_batches = len(dataloader)
     return loss_sum / num_batches, max_pi_sum / num_batches, sigma_sum / num_batches
 
 
