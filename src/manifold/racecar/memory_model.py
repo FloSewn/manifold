@@ -524,7 +524,8 @@ def plot_dream_rollout(
     horizon: int = 8,
     temperature: float = 0.5,
 ) -> Figure:
-    """Visualizes a multi-step autoregressive rollout (top: Ground Truth, bottom: MDN-RNN Rollout)."""
+    """Visualizes a multi-step autoregressive rollout 
+    (top: Ground Truth, bottom: MDN-RNN Rollout)."""
     vae.eval()
     rnn.eval()
 
