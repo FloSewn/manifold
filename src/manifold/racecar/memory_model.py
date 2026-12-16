@@ -120,7 +120,7 @@ class RNNDataset(Dataset):
                 # Target sequence: next states shifted by +1 time step (t + 1 to t + seq_len)
                 z_target = z[i + 1 : i + seq_len + 1]
 
-                # Combine state and action into a single feature vector: 
+                # Combine state and action into a single feature vector:
                 # (seq_len, z_dim + action_dim)
                 combined_input = np.concatenate([z_input, a_input], axis=-1)
                 self.inputs.append(combined_input)
@@ -253,7 +253,7 @@ def train_mdnrnn_epoch(
     device: torch.device,
     current_epoch: int,
 ) -> tuple[float, float, float]:
-    """Executes one full training epoch and returns average NLL loss, 
+    """Executes one full training epoch and returns average NLL loss,
     max component confidence, and mean sigma."""
     model.train()
     loss_sum = 0.0
@@ -282,7 +282,7 @@ def train_mdnrnn_epoch(
 
         # Track diagnostic metrics without affecting the computation graph
         with torch.no_grad():
-            # Highest component probability per step (measures mode collapse vs. 
+            # Highest component probability per step (measures mode collapse vs.
             # confident specialization)
             max_pi_vals, _ = torch.max(pi, dim=-1)
             max_pi_sum += float(max_pi_vals.mean().item())
@@ -434,7 +434,7 @@ def dream_rollout(
     temperature: float = 1.0,
 ) -> torch.Tensor:
     """
-    Runs the MDN-RNN autoregressively in closed-loop "dream mode" 
+    Runs the MDN-RNN autoregressively in closed-loop "dream mode"
     (open-loop w.r.t. real environment).
 
     Starting from `z_seed`, each predicted state z_{t+1} is fed directly back as the input
@@ -524,7 +524,7 @@ def plot_dream_rollout(
     horizon: int = 8,
     temperature: float = 0.5,
 ) -> Figure:
-    """Visualizes a multi-step autoregressive rollout 
+    """Visualizes a multi-step autoregressive rollout
     (top: Ground Truth, bottom: MDN-RNN Rollout)."""
     vae.eval()
     rnn.eval()
