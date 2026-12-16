@@ -325,66 +325,125 @@ def train_memory_model(
     model: MDNRNN,
     optimizer: torch.optim.Optimizer,
     train_loader: DataLoader,
-    val_loader: DataLoader | None,
+    val_loader: DataLoader,
     device: torch.device,
     writer: SummaryWriter,
     history: dict[str, list[Any]],
     epochs_to_run: int = 100,
     save_dir: str = "/content",
+    vae: nn.Module | None = None,
+    val_dataset: Dataset | None = None,
+    evolution_horizon: int = 8,
 ) -> dict[str, list[Any]]:
     """
-    Main training orchestrator for the MDN-RNN Memory Model.
-
-    Handles TensorBoard logging, best-validation checkpointing, and graceful
-    KeyboardInterrupt handling when stopping training manually in notebooks.
+    Executes the full MDN-RNN training loop with checkpointing, TensorBoard logging,
+    KeyboardInterrupt handling, and optional React evolution export (`react_mdn_evolution.npz`).
     """
     os.makedirs(save_dir, exist_ok=True)
-    checkpoint_path = os.path.join(save_dir, "mdnrnn_checkpoint.pth")
-    best_model_path = os.path.join(save_dir, "mdnrnn_best.pth")
-
     start_epoch = len(history["train_loss"])
-    best_val_loss = min(history["val_loss"]) if len(history["val_loss"]) > 0 else float("inf")
+
+    # Ensure new diagnostic keys exist in history (even when resuming old checkpoints)
+    for key in ["dream_rollouts", "step1_mse", "horizon_mse", "weight_norm"]:
+        history.setdefault(key, [])
+
+    # Prepare fixed validation sequence for tracking epoch-by-epoch dream evolution
+    track_evolution = vae is not None and val_dataset is not None
+    if track_evolution:
+        sample_in, sample_target = val_dataset[0]  # type: ignore[index]
+        h_steps = min(evolution_horizon, sample_in.size(0) - 1)
+        fixed_z_seed = sample_in[0, : model.z_dim].unsqueeze(0).to(device)
+        fixed_actions = sample_in[:h_steps, model.z_dim :].unsqueeze(0).to(device)
+        fixed_real_zs = sample_target[:h_steps].to(device)
+
+    best_val_loss = float("inf")
+    if len(history["val_loss"]) > 0:
+        best_val_loss = min(history["val_loss"])
 
     current_epoch = start_epoch
+
     try:
         for epoch_offset in range(epochs_to_run):
             current_epoch = start_epoch + epoch_offset + 1
 
-            # 1. Run one training epoch
-            train_loss, avg_max_pi, avg_sigma = train_mdnrnn_epoch(
-                model, train_loader, optimizer, device, current_epoch
+            train_loss, max_pi, mean_sigma = train_mdnrnn_epoch(
+                model=model,
+                dataloader=train_loader,
+                optimizer=optimizer,
+                device=device,
+                writer=writer,
+                current_epoch=current_epoch,
             )
+            val_loss = validate_mdnrnn_epoch(model, val_loader, device)
+
+            # Gradient norm on recurrent hidden-to-hidden weights
+            grad_norm = 0.0
+            if model.rnn.weight_hh_l0.grad is not None:
+                grad_norm = float(torch.norm(model.rnn.weight_hh_l0.grad).item())
 
             history["train_loss"].append(train_loss)
-            history["max_pi"].append(avg_max_pi)
-            history["sigma"].append(avg_sigma)
+            history["val_loss"].append(val_loss)
+            history["max_pi"].append(max_pi)
+            history["sigma"].append(mean_sigma)
+            history["grad_norm"].append(grad_norm)
 
-            # 2. Log scalars to TensorBoard
-            writer.add_scalar("MDN/Loss_Train", train_loss, current_epoch)
-            writer.add_scalar("MDN/Confidence_MaxPi", avg_max_pi, current_epoch)
-            writer.add_scalar("MDN/Uncertainty_Sigma", avg_sigma, current_epoch)
+            writer.add_scalar("Loss/Train_NLL_Epoch", train_loss, current_epoch)
+            writer.add_scalar("Loss/Val_NLL_Epoch", val_loss, current_epoch)
+            writer.add_scalar("Diagnostics/Max_Pi", max_pi, current_epoch)
+            writer.add_scalar("Diagnostics/Mean_Sigma", mean_sigma, current_epoch)
+            writer.add_scalar("Diagnostics/Grad_Norm", grad_norm, current_epoch)
 
-            # 3. Optional validation pass & best-model tracking
-            if val_loader is not None:
-                val_loss = validate_mdnrnn_epoch(model, val_loader, device)
-                history["val_loss"].append(val_loss)
-                writer.add_scalar("MDN/Loss_Validation", val_loss, current_epoch)
+            if track_evolution and vae is not None:
+                imgs_uint8, step1_mse, horizon_mse, weight_norm = extract_mdn_react_metrics(
+                    model=model,
+                    vae=vae,
+                    fixed_z_seed=fixed_z_seed,
+                    fixed_actions=fixed_actions,
+                    fixed_real_zs=fixed_real_zs,
+                )
+                history["dream_rollouts"].append(imgs_uint8)
+                history["step1_mse"].append(step1_mse)
+                history["horizon_mse"].append(horizon_mse)
+                history["weight_norm"].append(weight_norm)
 
-                if val_loss < best_val_loss:
-                    best_val_loss = val_loss
-                    save_mdnrnn_checkpoint(
-                        model, optimizer, current_epoch, history, best_model_path
-                    )
-                    print(f"🌟 Saved new best MDN-RNN at epoch {current_epoch}!")
+                writer.add_scalar("Diagnostics/Step1_Latent_MSE", step1_mse, current_epoch)
+                writer.add_scalar("Diagnostics/Horizon_Latent_MSE", horizon_mse, current_epoch)
 
-            # 4. Persist latest checkpoint and flush TensorBoard logs to disk
-            save_mdnrnn_checkpoint(model, optimizer, current_epoch, history, checkpoint_path)
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                save_mdnrnn_checkpoint(
+                    model=model,
+                    optimizer=optimizer,
+                    epoch=current_epoch,
+                    history=history,
+                    filepath=os.path.join(save_dir, "mdnrnn_best.pth"),
+                )
+
             writer.flush()
+            print(
+                f"Epoch {current_epoch:03d} | Train NLL: {train_loss:.4f} | "
+                f"Val NLL: {val_loss:.4f} | Max π: {max_pi:.3f} | σ: {mean_sigma:.3f}"
+            )
 
     except KeyboardInterrupt:
-        print(f"\n⏸️ MDN-RNN training manually paused at epoch {current_epoch}. Saving state...")
+        print(f"\nTraining manually paused at epoch {current_epoch}. Saving current state...")
 
-    save_mdnrnn_checkpoint(model, optimizer, current_epoch, history, checkpoint_path)
+    # Save latest checkpoint and React evolution archive
+    save_mdnrnn_checkpoint(
+        model=model,
+        optimizer=optimizer,
+        epoch=current_epoch,
+        history=history,
+        filepath=os.path.join(save_dir, "mdnrnn_checkpoint.pth"),
+    )
+
+    if track_evolution and vae is not None and len(history["dream_rollouts"]) > 0:
+        export_mdn_react_history(
+            history=history,
+            vae=vae,
+            fixed_real_zs=fixed_real_zs,
+            filepath=os.path.join(save_dir, "react_mdn_evolution.npz"),
+        )
+
     return history
 
 
