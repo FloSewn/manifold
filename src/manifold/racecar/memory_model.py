@@ -746,7 +746,7 @@ def export_mdnrnn_assets(
         (dummy_z, dummy_action, dummy_h, dummy_c),
         onnx_path,
         export_params=True,
-        opset_version=14,
+        opset_version=18,
         input_names=["z", "action", "h_in", "c_in"],
         output_names=["pi", "mu", "sigma", "h_out", "c_out"],
     )
@@ -766,7 +766,10 @@ def export_mdnrnn_assets(
         "n_gaussians": model.n_gaussians,
     }
     if history is not None:
-        meta["history"] = history
+        # Exclude image arrays (`dream_rollouts`) and ensure all scalar series are Python floats
+        meta["history"] = {
+            k: [float(x) for x in v] for k, v in history.items() if k != "dream_rollouts"
+        }
 
     with open(meta_path, "w") as f:
         json.dump(meta, f)
