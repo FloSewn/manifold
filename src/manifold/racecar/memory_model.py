@@ -120,7 +120,8 @@ class RNNDataset(Dataset):
                 # Target sequence: next states shifted by +1 time step (t + 1 to t + seq_len)
                 z_target = z[i + 1 : i + seq_len + 1]
 
-                # Combine state and action into a single feature vector: (seq_len, z_dim + action_dim)
+                # Combine state and action into a single feature vector: 
+                # (seq_len, z_dim + action_dim)
                 combined_input = np.concatenate([z_input, a_input], axis=-1)
                 self.inputs.append(combined_input)
                 self.targets.append(z_target)
@@ -252,7 +253,8 @@ def train_mdnrnn_epoch(
     device: torch.device,
     current_epoch: int,
 ) -> tuple[float, float, float]:
-    """Executes one full training epoch and returns average NLL loss, max component confidence, and mean sigma."""
+    """Executes one full training epoch and returns average NLL loss, 
+    max component confidence, and mean sigma."""
     model.train()
     loss_sum = 0.0
     max_pi_sum = 0.0
@@ -280,7 +282,8 @@ def train_mdnrnn_epoch(
 
         # Track diagnostic metrics without affecting the computation graph
         with torch.no_grad():
-            # Highest component probability per step (measures mode collapse vs. confident specialization)
+            # Highest component probability per step (measures mode collapse vs. 
+            # confident specialization)
             max_pi_vals, _ = torch.max(pi, dim=-1)
             max_pi_sum += float(max_pi_vals.mean().item())
             # Average predicted standard deviation (measures epistemic/aleatoric uncertainty)
@@ -368,7 +371,9 @@ def train_memory_model(
 
                 if val_loss < best_val_loss:
                     best_val_loss = val_loss
-                    save_mdnrnn_checkpoint(model, optimizer, current_epoch, history, best_model_path)
+                    save_mdnrnn_checkpoint(
+                        model, optimizer, current_epoch, history, best_model_path
+                    )
                     print(f"🌟 Saved new best MDN-RNN at epoch {current_epoch}!")
 
             # 4. Persist latest checkpoint and flush TensorBoard logs to disk
@@ -429,7 +434,8 @@ def dream_rollout(
     temperature: float = 1.0,
 ) -> torch.Tensor:
     """
-    Runs the MDN-RNN autoregressively in closed-loop "dream mode" (open-loop w.r.t. real environment).
+    Runs the MDN-RNN autoregressively in closed-loop "dream mode" 
+    (open-loop w.r.t. real environment).
 
     Starting from `z_seed`, each predicted state z_{t+1} is fed directly back as the input
     for step t+1 without consulting ground-truth observations.
