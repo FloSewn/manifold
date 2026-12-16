@@ -15,3 +15,10 @@ UV_HTTP_TIMEOUT=120 uv sync --dev
 uv run pre-commit install
 uv run pre-commit install --hook-type commit-msg
 ```
+
+
+### 3. Check with ruff
+```bash
+uv run ruff format .
+uv run ruff check --fix .
+```

@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.onnx
 from matplotlib.figure import Figure
+from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard import SummaryWriter
 from tqdm.auto import tqdm
@@ -640,3 +641,187 @@ def export_mdnrnn_assets(
         json.dump(meta, f)
 
     print("✅ Export complete! mdnrnn.onnx and mdnrnn_meta.json are ready for React.")
+
+
+def extract_mdn_react_metrics(
+    model: MDNRNN,
+    vae: nn.Module,
+    fixed_z_seed: torch.Tensor,
+    fixed_actions: torch.Tensor,
+    fixed_real_zs: torch.Tensor,
+) -> tuple[np.ndarray, float, float, float]:
+    """
+    Evaluates a fixed validation sequence at the end of an epoch:
+    - Generates an 8-step closed-loop dream rollout decoded to uint8 images (H, 64, 64, 3).
+    - Computes 1-step and multi-step latent MSE drift.
+    - Measures bottleneck weight norm on `fc_mu`.
+    """
+    model.eval()
+    vae.eval()
+    with torch.no_grad():
+        dreamed_zs = dream_rollout(model, fixed_z_seed, fixed_actions, temperature=0.0)
+
+        step1_mse = float(F.mse_loss(dreamed_zs[0], fixed_real_zs[0]).item())
+        horizon_mse = float(F.mse_loss(dreamed_zs, fixed_real_zs).item())
+
+        dream_imgs = vae.decode(dreamed_zs)  # type: ignore[operator]
+        imgs_np = dream_imgs.cpu().permute(0, 2, 3, 1).numpy()
+        imgs_uint8 = (imgs_np * 255.0).astype(np.uint8)
+
+        weight_norm = float(torch.norm(model.fc_mu.weight.data).item())
+
+    return imgs_uint8, step1_mse, horizon_mse, weight_norm
+
+
+def export_mdn_react_history(
+    history: dict[str, list[Any]],
+    vae: nn.Module,
+    fixed_real_zs: torch.Tensor,
+    filepath: str,
+) -> None:
+    """Saves MDN-RNN training evolution as a compressed .npz archive for React."""
+    vae.eval()
+    with torch.no_grad():
+        real_imgs = vae.decode(fixed_real_zs).cpu().permute(0, 2, 3, 1).numpy()  # type: ignore[operator]
+        real_uint8 = (real_imgs * 255.0).astype(np.uint8)
+
+    np.savez_compressed(
+        filepath,
+        dream_rollouts=np.array(history["dream_rollouts"]),  # (Epochs, Horizon, 64, 64, 3)
+        real_rollout=real_uint8,  # (Horizon, 64, 64, 3)
+        train_loss=np.array(history["train_loss"]),
+        val_loss=np.array(history["val_loss"]),
+        step1_mse=np.array(history["step1_mse"]),
+        horizon_mse=np.array(history["horizon_mse"]),
+        max_pi=np.array(history["max_pi"]),
+        sigma=np.array(history["sigma"]),
+        grad_norms=np.array(history["grad_norm"]),
+        weight_norms=np.array(history["weight_norm"]),
+    )
+    print(f"React evolution archive saved: {os.path.basename(filepath)}")
+
+
+def plot_mdn_diagnostics(
+    model: MDNRNN,
+    dataset: Dataset,
+    device: torch.device,
+    history: dict[str, list[Any]],
+    max_horizon: int = 25,
+    num_eval_sequences: int = 32,
+) -> Figure:
+    """
+    Creates a 3-panel diagnostic figure for the Memory Model:
+    1. Train vs. Validation NLL Loss
+    2. Multi-step Open-Loop Latent Drift (MSE over forecast horizon k=1..max_horizon)
+    3. Gaussian Mixture Weights (pi_1..pi_5) across a single episode (Mode Specialization)
+    """
+    model.eval()
+    fig = Figure(figsize=(16, 4.8))
+    axes = fig.subplots(1, 3)
+
+    # --- Plot 1: NLL Loss Curve ---
+    axes[0].plot(history["train_loss"], label="Train NLL", color="#1d4ed8", linewidth=2)
+    if len(history.get("val_loss", [])) > 0:
+        axes[0].plot(history["val_loss"], label="Val NLL", color="#0d9488", linewidth=2)
+    axes[0].set_title("1. Negative Log-Likelihood (NLL)")
+    axes[0].set_xlabel("Epoch")
+    axes[0].set_ylabel("NLL Loss")
+    axes[0].grid(True, alpha=0.3)
+    axes[0].legend()
+
+    # --- Plot 2: Open-Loop Horizon Drift ---
+    sample_indices = np.linspace(
+        0, len(dataset) - 1, min(num_eval_sequences, len(dataset)), dtype=int
+    )
+    horizon_errors = np.zeros(max_horizon)
+    valid_count = 0
+
+    with torch.no_grad():
+        for idx in sample_indices:
+            inputs, targets = dataset[int(idx)]
+            if inputs.size(0) <= max_horizon:
+                continue
+            z_seed = inputs[0, : model.z_dim].unsqueeze(0).to(device)
+            actions = inputs[:max_horizon, model.z_dim :].unsqueeze(0).to(device)
+            real_zs = targets[:max_horizon].to(device)
+
+            dream_det = dream_rollout(model, z_seed, actions, temperature=0.0)
+            mse_per_step = torch.mean((dream_det - real_zs) ** 2, dim=-1).cpu().numpy()
+            horizon_errors += mse_per_step
+            valid_count += 1
+
+    if valid_count > 0:
+        horizon_errors /= valid_count
+
+    steps = np.arange(1, max_horizon + 1)
+    axes[1].plot(steps, horizon_errors, marker="o", markersize=4, color="#7c3aed", linewidth=2)
+    axes[1].set_title("2. Closed-Loop Latent Drift")
+    axes[1].set_xlabel("Dream Horizon Step k")
+    axes[1].set_ylabel("Latent MSE ||z_dream - z_real||²")
+    axes[1].grid(True, alpha=0.3)
+
+    # --- Plot 3: Gaussian Component Specialization (pi_1 .. pi_K) ---
+    sample_in, _ = dataset[0]
+    with torch.no_grad():
+        z_in = sample_in[:, : model.z_dim].unsqueeze(0).to(device)
+        a_in = sample_in[:, model.z_dim :].unsqueeze(0).to(device)
+        pi, _, _, _ = model(z_in, a_in)
+        pi_np = pi.squeeze(0).cpu().numpy()  # (SeqLen, n_gaussians)
+
+    for k in range(model.n_gaussians):
+        axes[2].plot(pi_np[:, k], label=f"Mode π_{k + 1}", linewidth=1.6, alpha=0.85)
+    axes[2].set_title("3. Mixture Responsibility over Time")
+    axes[2].set_xlabel("Time Step t")
+    axes[2].set_ylabel("Component Weight π_k")
+    axes[2].set_ylim(-0.05, 1.05)
+    axes[2].grid(True, alpha=0.3)
+    axes[2].legend(loc="upper right", fontsize=8)
+
+    fig.tight_layout()
+    return fig
+
+
+class DreamExplorer:
+    """Backend helper for interactive dream rollout inspection in notebooks (no ipywidgets)."""
+
+    def __init__(
+        self,
+        vae: nn.Module,
+        rnn: MDNRNN,
+        dataset: Dataset,
+        device: torch.device,
+    ) -> None:
+        self.vae = vae.eval()
+        self.rnn = rnn.eval()
+        self.dataset = dataset
+        self.device = device
+
+    def render_step(
+        self,
+        seq_idx: int,
+        horizon_step: int,
+        temperature: float = 0.2,
+        img_size: int = 256,
+    ) -> tuple[Image.Image, Image.Image]:
+        """Returns (ground_truth_pil, dreamed_pil) at step `horizon_step` for sequence `seq_idx`."""
+        inputs, targets = self.dataset[seq_idx]
+        max_h = inputs.size(0) - 1
+        step = max(1, min(horizon_step, max_h))
+
+        z_seed = inputs[0, : self.rnn.z_dim].unsqueeze(0).to(self.device)
+        actions = inputs[:step, self.rnn.z_dim :].unsqueeze(0).to(self.device)
+        real_z = targets[step - 1].unsqueeze(0).to(self.device)
+
+        dreamed_zs = dream_rollout(self.rnn, z_seed, actions, temperature=temperature)
+        dream_z = dreamed_zs[-1].unsqueeze(0)
+
+        with torch.no_grad():
+            real_tensor = self.vae.decode(real_z)  # type: ignore[operator]
+            dream_tensor = self.vae.decode(dream_z)  # type: ignore[operator]
+
+        def to_pil(tensor: torch.Tensor) -> Image.Image:
+            arr = tensor.squeeze(0).cpu().permute(1, 2, 0).numpy()
+            uint8 = (np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
+            return Image.fromarray(uint8).resize((img_size, img_size), Image.NEAREST)
+
+        return to_pil(real_tensor), to_pil(dream_tensor)
