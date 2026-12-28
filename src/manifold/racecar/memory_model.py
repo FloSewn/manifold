@@ -187,6 +187,31 @@ def _sample_step_batch(
     return torch.clamp(z_next, min=-3.5, max=3.5).unsqueeze(1)
 
 
+def _sample_sequence_batch(
+    pi: torch.Tensor,
+    mu: torch.Tensor,
+    sigma: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Vectorized sequence sampling of z_{t+1} across all time steps in parallel:
+    (Batch, SeqLen, K, z_dim) -> (Batch, SeqLen, z_dim).
+    Eliminates slow Python time-step loops during Scheduled Sampling.
+    """
+    batch_size, seq_len, n_gaussians, z_dim = mu.shape
+    pi_flat = pi.reshape(-1, n_gaussians)  # (Batch * SeqLen, K)
+    chosen_k = torch.multinomial(pi_flat, num_samples=1).squeeze(-1)  # (Batch * SeqLen,)
+
+    flat_idx = torch.arange(batch_size * seq_len, device=mu.device)
+    mu_flat = mu.reshape(-1, n_gaussians, z_dim)
+    sigma_flat = sigma.reshape(-1, n_gaussians, z_dim)
+
+    chosen_mu = mu_flat[flat_idx, chosen_k, :]
+    chosen_sigma = sigma_flat[flat_idx, chosen_k, :]
+
+    z_next = chosen_mu + chosen_sigma * torch.randn_like(chosen_mu)
+    return torch.clamp(z_next, min=-3.5, max=3.5).view(batch_size, seq_len, z_dim)
+
+
 def _default_mdn_history() -> dict[str, list[Any]]:
     """Returns a fresh, complete history dictionary with all tracked metric keys."""
     return {
@@ -267,13 +292,13 @@ def train_mdnrnn_epoch(
     device: torch.device,
     writer: SummaryWriter | None = None,
     current_epoch: int | None = None,
-    noise_std: float = 0.05,
+    noise_std: float = 0.02,
     ss_prob: float = 0.0,
 ) -> tuple[float, float, float]:
     """
-    Executes one training epoch with:
-    - Latent Gaussian noise injection (`noise_std`) for OOD robustness.
-    - Scheduled Sampling (`ss_prob`) to mitigate closed-loop exposure bias.
+    Executes one fast, cuDNN-accelerated training epoch with:
+    - Latent Gaussian noise injection (`noise_std`).
+    - Vectorized 2-pass Scheduled Sampling (`ss_prob`) without Python step loops.
     """
     model.train()
     loss_sum = 0.0
@@ -288,44 +313,27 @@ def train_mdnrnn_epoch(
         z_gt = inputs[:, :, : model.z_dim]
         a_in = inputs[:, :, model.z_dim :]
 
-        # Inject gentle Gaussian noise onto input latents so the RNN learns to recover
-        # from slightly perturbed / off-track states
-        if noise_std > 0.0:
-            z_noisy = z_gt + torch.randn_like(z_gt) * noise_std
-        else:
-            z_noisy = z_gt
+        z_noisy = z_gt + torch.randn_like(z_gt) * noise_std if noise_std > 0.0 else z_gt
 
         optimizer.zero_grad()
 
         if ss_prob <= 0.0:
-            # Fast parallel Teacher-Forcing pass
             pi, mu, sigma, _ = model(z_noisy, a_in)
         else:
-            # Step-by-step Scheduled Sampling pass: randomly replace ground-truth z_t
-            # with the model's own previous prediction z_hat_t
-            seq_len = z_noisy.size(1)
-            hidden: tuple[torch.Tensor, torch.Tensor] | None = None
-            pi_list: list[torch.Tensor] = []
-            mu_list: list[torch.Tensor] = []
-            sigma_list: list[torch.Tensor] = []
+            # Pass 1: Parallel rollout to generate predicted next states z_hat_{1..T}
+            with torch.no_grad():
+                pi_1, mu_1, sigma_1, _ = model(z_noisy, a_in)
+                pred_zs = _sample_sequence_batch(pi_1, mu_1, sigma_1)
 
-            curr_z = z_noisy[:, 0:1, :]
-            for t in range(seq_len):
-                curr_a = a_in[:, t : t + 1, :]
-                pi_t, mu_t, sigma_t, hidden = model(curr_z, curr_a, hidden)
-                pi_list.append(pi_t)
-                mu_list.append(mu_t)
-                sigma_list.append(sigma_t)
+                # Shift predictions by 1 step so pred_zs[:, t-1] replaces z_noisy[:, t]
+                mask = (
+                    torch.rand((z_noisy.size(0), z_noisy.size(1) - 1, 1), device=device) < ss_prob
+                )
+                z_later = torch.where(mask, pred_zs[:, :-1, :], z_noisy[:, 1:, :])
+                z_mixed = torch.cat([z_noisy[:, :1, :], z_later], dim=1)
 
-                if t + 1 < seq_len:
-                    with torch.no_grad():
-                        pred_next_z = _sample_step_batch(pi_t, mu_t, sigma_t)
-                    use_pred = torch.rand((z_noisy.size(0), 1, 1), device=device) < ss_prob
-                    curr_z = torch.where(use_pred, pred_next_z, z_noisy[:, t + 1 : t + 2, :])
-
-            pi = torch.cat(pi_list, dim=1)
-            mu = torch.cat(mu_list, dim=1)
-            sigma = torch.cat(sigma_list, dim=1)
+            # Pass 2: Parallel cuDNN forward pass on mixed ground-truth / predicted sequence
+            pi, mu, sigma, _ = model(z_mixed, a_in)
 
         loss = mdn_loss_function(pi, mu, sigma, targets)
         loss.backward()
