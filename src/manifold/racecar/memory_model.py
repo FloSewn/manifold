@@ -19,11 +19,10 @@ from tqdm.auto import tqdm
 
 class MDNRNN(nn.Module):
     """
-    Mixture Density Network + LSTM (Memory Model) for latent state transitions.
+    Mixture Density Network + LSTM (Memory Model) with Residual Latent Transitions.
 
-    Instead of predicting a single deterministic next state z_{t+1}, the network
-    outputs the parameters (pi, mu, sigma) of K diagonal Gaussian distributions.
-    This captures stochasticity and multimodal futures (e.g. steering left vs. right).
+    Predicts K diagonal Gaussian distributions for the next latent state z_{t+1}
+    via residual learning: mu_k(z_t, a_t, h_t) = z_t + delta_mu_k(z_t, a_t, h_t).
     """
 
     def __init__(
@@ -40,7 +39,6 @@ class MDNRNN(nn.Module):
         self.n_gaussians = n_gaussians
 
         # 1. Temporal Backbone (LSTM)
-        # Processes concatenated (latent state z_t + control action a_t) at each time step
         self.rnn = nn.LSTM(
             input_size=z_dim + action_dim,
             hidden_size=hidden_dim,
@@ -48,13 +46,8 @@ class MDNRNN(nn.Module):
         )
 
         # 2. Mixture Density Network (MDN) Projection Heads
-        # pi: Mixing coefficients (probability of choosing each of the K Gaussians)
         self.fc_pi = nn.Linear(hidden_dim, n_gaussians)
-
-        # mu: Predicted mean of z_{t+1} for each Gaussian component and each latent dim
         self.fc_mu = nn.Linear(hidden_dim, n_gaussians * z_dim)
-
-        # sigma: Predicted standard deviation (uncertainty) for each component and dim
         self.fc_sigma = nn.Linear(hidden_dim, n_gaussians * z_dim)
 
     def forward(
@@ -65,29 +58,24 @@ class MDNRNN(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         # z shape:      (Batch, SeqLen, z_dim)
         # action shape: (Batch, SeqLen, action_dim)
-
-        # 1. Concatenate latent state and action along the feature dimension
         rnn_input = torch.cat([z, action], dim=-1)
-
-        # 2. Propagate sequence through the LSTM
-        # out shape: (Batch, SeqLen, hidden_dim)
         out, next_hidden = self.rnn(rnn_input, hidden)
 
-        # 3. Project hidden states to raw MDN parameters
         raw_pi = self.fc_pi(out)
         raw_mu = self.fc_mu(out)
         raw_sigma = self.fc_sigma(out)
 
-        # 4. Reshape mu and sigma to separate Gaussian components from latent dimensions
-        # Shape: (Batch, SeqLen, n_gaussians, z_dim)
-        mu = raw_mu.view(-1, out.size(1), self.n_gaussians, self.z_dim)
+        # Reshape to (Batch, SeqLen, n_gaussians, z_dim)
+        delta_mu = raw_mu.view(-1, out.size(1), self.n_gaussians, self.z_dim)
         sigma = raw_sigma.view(-1, out.size(1), self.n_gaussians, self.z_dim)
 
-        # 5. Apply mathematical constraints via activation functions:
-        # - Mixing weights pi must form a valid categorical distribution (sum to 1)
+        # Residual connection: predict delta_z and add to current z_t.
+        # Keeps absolute z_{t+1} interface intact for loss, rollouts, and ONNX export.
+        mu = z.unsqueeze(2) + delta_mu
+
         pi = F.softmax(raw_pi, dim=-1)
-        # - Standard deviations sigma must be strictly positive (> 0)
-        sigma = torch.exp(sigma)
+        # Clamp log-sigma slightly before exp() for numerical stability in closed-loop rollouts
+        sigma = torch.exp(torch.clamp(sigma, min=-7.0, max=2.0))
 
         return pi, mu, sigma, next_hidden
 
@@ -96,15 +84,21 @@ class RNNDataset(Dataset):
     """
     Constructs time-shifted sequences (z_t, a_t) -> z_{t+1} from pre-encoded .npz rollouts.
 
-    Long episodes are sliced into fixed-length windows (`seq_len`) for Truncated
-    Backpropagation Through Time (BPTT).
+    Supports symmetric time-reversal augmentation (`augment_reverse=True`) so the memory
+    model learns both clockwise and counter-clockwise dynamics without re-collecting data.
     """
 
-    def __init__(self, latent_dir: str, seq_len: int = 64) -> None:
+    def __init__(
+        self,
+        latent_dir: str,
+        seq_len: int = 64,
+        augment_reverse: bool = True,
+    ) -> None:
         self.files = sorted(Path(latent_dir).glob("*.npz"))
         self.seq_len = seq_len
-        self.inputs: list[np.ndarray] = []
-        self.targets: list[np.ndarray] = []
+        self.augment_reverse = augment_reverse
+        self.z_windows: list[np.ndarray] = []
+        self.action_windows: list[np.ndarray] = []
 
         print(f"Loading {len(self.files)} latent episodes into memory...")
         for f in tqdm(self.files):
@@ -112,30 +106,40 @@ class RNNDataset(Dataset):
                 z: np.ndarray = data["z"]  # Shape: (Frames, z_dim)
                 actions: np.ndarray = data["actions"]  # Shape: (Frames, action_dim)
 
-            # Slide a window of length `seq_len` across the episode
+            # Store windows of length `seq_len + 1` so both forward and reversed
+            # transitions (z_t, a_t) -> z_{t+1} can be sliced on the fly
             for i in range(0, len(z) - seq_len):
-                # Input sequence: states and actions from step t to t + seq_len - 1
-                z_input = z[i : i + seq_len]
-                a_input = actions[i : i + seq_len]
+                self.z_windows.append(z[i : i + seq_len + 1])
+                self.action_windows.append(actions[i : i + seq_len])
 
-                # Target sequence: next states shifted by +1 time step (t + 1 to t + seq_len)
-                z_target = z[i + 1 : i + seq_len + 1]
-
-                # Combine state and action into a single feature vector:
-                # (seq_len, z_dim + action_dim)
-                combined_input = np.concatenate([z_input, a_input], axis=-1)
-                self.inputs.append(combined_input)
-                self.targets.append(z_target)
-
-        print(f"RNNDataset ready: {len(self.inputs)} sequences (SeqLen={seq_len}).")
+        print(
+            f"RNNDataset ready: {len(self.z_windows)} sequences "
+            f"(SeqLen={seq_len}, TimeReversal={augment_reverse})."
+        )
 
     def __len__(self) -> int:
-        return len(self.inputs)
+        return len(self.z_windows)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        z_win = self.z_windows[idx]  # (seq_len + 1, z_dim)
+        a_win = self.action_windows[idx]  # (seq_len, action_dim)
+
+        if self.augment_reverse and np.random.rand() < 0.5:
+            # Reverse temporal order and invert control signs (steer, accel)
+            z_rev = z_win[::-1].copy()
+            a_rev = -a_win[::-1].copy()
+            z_input = z_rev[:-1]
+            z_target = z_rev[1:]
+            a_input = a_rev
+        else:
+            z_input = z_win[:-1]
+            z_target = z_win[1:]
+            a_input = a_win
+
+        combined_input = np.concatenate([z_input, a_input], axis=-1)
         return (
-            torch.tensor(self.inputs[idx], dtype=torch.float32),
-            torch.tensor(self.targets[idx], dtype=torch.float32),
+            torch.tensor(combined_input, dtype=torch.float32),
+            torch.tensor(z_target, dtype=torch.float32),
         )
 
 
@@ -147,37 +151,39 @@ def mdn_loss_function(
 ) -> torch.Tensor:
     """
     Computes the Negative Log-Likelihood (NLL) under a K-component diagonal Gaussian Mixture Model.
-
-    Formula: L = -log( sum_{k=1}^K pi_k * N(z_{t+1} | mu_k, sigma_k) )
-    Evaluated in log-space using the Log-Sum-Exp trick to prevent numerical underflow.
     """
-    # 1. Broadcast target_z across the K Gaussian components
-    # Shape: (Batch, SeqLen, z_dim) -> (Batch, SeqLen, 1, z_dim)
     target_z_expanded = target_z.unsqueeze(2)
-
-    # 2. Construct independent Normal distributions for every component k and latent dim d
     normal_dist = D.Normal(mu, sigma)
-
-    # 3. Compute log-probability log N(z_d | mu_{k,d}, sigma_{k,d})
-    # Shape: (Batch, SeqLen, n_gaussians, z_dim)
     log_prob = normal_dist.log_prob(target_z_expanded)
-
-    # 4. Because latent dimensions are modeled with diagonal covariance (independent given k),
-    # the joint log-density of component k is the sum over all z_dim dimensions
-    # Shape: (Batch, SeqLen, n_gaussians)
     log_prob = torch.sum(log_prob, dim=3)
 
-    # 5. Multiply by mixing weights pi_k in log-space: log(pi_k * N_k) = log(pi_k) + log(N_k)
-    # Add small epsilon (1e-8) to avoid log(0) -> NaN
     log_pi = torch.log(pi + 1e-8)
     weighted_log_prob = log_pi + log_prob
-
-    # 6. Marginalize over all K components using the numerically stable Log-Sum-Exp trick
-    # Shape: (Batch, SeqLen)
     log_sum = torch.logsumexp(weighted_log_prob, dim=2)
 
-    # 7. Minimize the negative log-likelihood averaged over batch and sequence length
     return -torch.mean(log_sum)
+
+
+def _sample_step_batch(
+    pi: torch.Tensor,
+    mu: torch.Tensor,
+    sigma: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Vectorized batch sampling of z_{t+1} for a single time step 
+    (Batch, 1, K, z_dim) -> (Batch, 1, z_dim).
+    Used during Scheduled Sampling to feed predicted states back into the LSTM.
+    """
+    batch_size, _, n_gaussians, z_dim = mu.shape
+    pi_flat = pi[:, 0, :]  # (Batch, K)
+    chosen_k = torch.multinomial(pi_flat, num_samples=1).squeeze(-1)  # (Batch,)
+
+    batch_idx = torch.arange(batch_size, device=mu.device)
+    chosen_mu = mu[batch_idx, 0, chosen_k, :]  # (Batch, z_dim)
+    chosen_sigma = sigma[batch_idx, 0, chosen_k, :]  # (Batch, z_dim)
+
+    z_next = chosen_mu + chosen_sigma * torch.randn_like(chosen_mu)
+    return torch.clamp(z_next, min=-3.5, max=3.5).unsqueeze(1)
 
 
 def _default_mdn_history() -> dict[str, list[Any]]:
@@ -223,16 +229,11 @@ def load_mdnrnn_checkpoint(
     freeze: bool = False,
     device: torch.device = torch.device("cpu"),
 ) -> tuple[int, dict[str, list[Any]]]:
-    """
-    Restores an MDN-RNN checkpoint.
-    - `freeze=True`: Sets eval mode and disables gradients (for Controller training / inference).
-    - `freeze=False`: Restores optimizer state to seamlessly resume training.
-    """
+    """Restores an MDN-RNN checkpoint."""
     if not os.path.exists(filepath):
         print(f"⚠️ No checkpoint found at {filepath}. Starting fresh from epoch 0.")
         return 0, _default_mdn_history()
 
-    # weights_only=False is required because the checkpoint dictionary stores history lists
     checkpoint = torch.load(filepath, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model_state_dict"])
 
@@ -265,10 +266,13 @@ def train_mdnrnn_epoch(
     device: torch.device,
     writer: SummaryWriter | None = None,
     current_epoch: int | None = None,
+    noise_std: float = 0.05,
+    ss_prob: float = 0.0,
 ) -> tuple[float, float, float]:
     """
-    Executes one training epoch and returns average NLL loss, max pi, and mean sigma.
-    Optionally logs batch-level NLL loss to TensorBoard if `writer` and `current_epoch` are passed.
+    Executes one training epoch with:
+    - Latent Gaussian noise injection (`noise_std`) for OOD robustness.
+    - Scheduled Sampling (`ss_prob`) to mitigate closed-loop exposure bias.
     """
     model.train()
     loss_sum = 0.0
@@ -280,30 +284,61 @@ def train_mdnrnn_epoch(
         inputs = inputs.to(device)
         targets = targets.to(device)
 
-        # Split combined input tensor back into latent vectors z_t and actions a_t
-        z_in = inputs[:, :, : model.z_dim]
+        z_gt = inputs[:, :, : model.z_dim]
         a_in = inputs[:, :, model.z_dim :]
+
+        # Inject gentle Gaussian noise onto input latents so the RNN learns to recover
+        # from slightly perturbed / off-track states
+        if noise_std > 0.0:
+            z_noisy = z_gt + torch.randn_like(z_gt) * noise_std
+        else:
+            z_noisy = z_gt
 
         optimizer.zero_grad()
 
-        # Forward pass (initial LSTM hidden state defaults to zeros when None)
-        pi, mu, sigma, _ = model(z_in, a_in)
+        if ss_prob <= 0.0:
+            # Fast parallel Teacher-Forcing pass
+            pi, mu, sigma, _ = model(z_noisy, a_in)
+        else:
+            # Step-by-step Scheduled Sampling pass: randomly replace ground-truth z_t
+            # with the model's own previous prediction z_hat_t
+            seq_len = z_noisy.size(1)
+            hidden: tuple[torch.Tensor, torch.Tensor] | None = None
+            pi_list: list[torch.Tensor] = []
+            mu_list: list[torch.Tensor] = []
+            sigma_list: list[torch.Tensor] = []
+
+            curr_z = z_noisy[:, 0:1, :]
+            for t in range(seq_len):
+                curr_a = a_in[:, t : t + 1, :]
+                pi_t, mu_t, sigma_t, hidden = model(curr_z, curr_a, hidden)
+                pi_list.append(pi_t)
+                mu_list.append(mu_t)
+                sigma_list.append(sigma_t)
+
+                if t + 1 < seq_len:
+                    with torch.no_grad():
+                        pred_next_z = _sample_step_batch(pi_t, mu_t, sigma_t)
+                    use_pred = torch.rand((z_noisy.size(0), 1, 1), device=device) < ss_prob
+                    curr_z = torch.where(use_pred, pred_next_z, z_noisy[:, t + 1 : t + 2, :])
+
+            pi = torch.cat(pi_list, dim=1)
+            mu = torch.cat(mu_list, dim=1)
+            sigma = torch.cat(sigma_list, dim=1)
+
         loss = mdn_loss_function(pi, mu, sigma, targets)
         loss.backward()
 
-        # Gradient clipping prevents exploding gradients in recurrent networks
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
         loss_val = float(loss.item())
         loss_sum += loss_val
 
-        # Batch-level TensorBoard logging (consistent with vision_model.py)
         if writer is not None and current_epoch is not None:
             global_step = (current_epoch - 1) * num_batches + batch_idx
             writer.add_scalar("Batch/Train_NLL", loss_val, global_step)
 
-        # Track diagnostic metrics without affecting the computation graph
         with torch.no_grad():
             max_pi_vals, _ = torch.max(pi, dim=-1)
             max_pi_sum += float(max_pi_vals.mean().item())
@@ -343,12 +378,7 @@ def extract_mdn_react_metrics(
     fixed_actions: torch.Tensor,
     fixed_real_zs: torch.Tensor,
 ) -> tuple[np.ndarray, float, float, float]:
-    """
-    Evaluates a fixed validation sequence at the end of an epoch:
-    - Generates an 8-step closed-loop dream rollout decoded to uint8 images (H, 64, 64, 3).
-    - Computes 1-step and multi-step latent MSE drift.
-    - Measures bottleneck weight norm on `fc_mu`.
-    """
+    """Evaluates a fixed validation sequence at the end of an epoch."""
     model.eval()
     vae.eval()
     with torch.no_grad():
@@ -380,8 +410,8 @@ def export_mdn_react_history(
 
     np.savez_compressed(
         filepath,
-        dream_rollouts=np.array(history["dream_rollouts"]),  # (Epochs, Horizon, 64, 64, 3)
-        real_rollout=real_uint8,  # (Horizon, 64, 64, 3)
+        dream_rollouts=np.array(history["dream_rollouts"]),
+        real_rollout=real_uint8,
         train_loss=np.array(history["train_loss"]),
         val_loss=np.array(history["val_loss"]),
         step1_mse=np.array(history["step1_mse"]),
@@ -407,18 +437,20 @@ def train_memory_model(
     vae: nn.Module | None = None,
     val_dataset: Dataset | None = None,
     evolution_horizon: int = 8,
+    noise_std: float = 0.05,
+    max_ss_prob: float = 0.30,
 ) -> dict[str, list[Any]]:
     """
-    Executes the full MDN-RNN training loop with checkpointing, TensorBoard logging,
-    KeyboardInterrupt handling, and optional React evolution export (`react_mdn_evolution.npz`).
+    Executes the full MDN-RNN training loop with Scheduled Sampling curriculum,
+    Latent Noise Injection, checkpointing, and optional React evolution export.
     """
     os.makedirs(save_dir, exist_ok=True)
     for key, default_val in _default_mdn_history().items():
         history.setdefault(key, default_val)
 
     start_epoch = len(history["train_loss"])
+    total_target_epochs = start_epoch + epochs_to_run
 
-    # Prepare fixed validation sequence for tracking epoch-by-epoch dream evolution
     track_evolution = vae is not None and val_dataset is not None
     if track_evolution:
         sample_in, sample_target = val_dataset[0]  # type: ignore[index]
@@ -437,6 +469,10 @@ def train_memory_model(
         for epoch_offset in range(epochs_to_run):
             current_epoch = start_epoch + epoch_offset + 1
 
+            # Linear curriculum for Scheduled Sampling: 0.0 -> max_ss_prob
+            progress = current_epoch / max(1, total_target_epochs)
+            current_ss_prob = min(max_ss_prob, progress * max_ss_prob)
+
             train_loss, max_pi, mean_sigma = train_mdnrnn_epoch(
                 model=model,
                 dataloader=train_loader,
@@ -444,10 +480,11 @@ def train_memory_model(
                 device=device,
                 writer=writer,
                 current_epoch=current_epoch,
+                noise_std=noise_std,
+                ss_prob=current_ss_prob,
             )
             val_loss = validate_mdnrnn_epoch(model, val_loader, device)
 
-            # Gradient norm on recurrent hidden-to-hidden weights
             grad_norm = 0.0
             if model.rnn.weight_hh_l0.grad is not None:
                 grad_norm = float(torch.norm(model.rnn.weight_hh_l0.grad).item())
@@ -463,6 +500,7 @@ def train_memory_model(
             writer.add_scalar("Diagnostics/Max_Pi", max_pi, current_epoch)
             writer.add_scalar("Diagnostics/Mean_Sigma", mean_sigma, current_epoch)
             writer.add_scalar("Diagnostics/Grad_Norm", grad_norm, current_epoch)
+            writer.add_scalar("Diagnostics/Scheduled_Sampling_Prob", current_ss_prob, current_epoch)
 
             if track_evolution and vae is not None:
                 imgs_uint8, step1_mse, horizon_mse, weight_norm = extract_mdn_react_metrics(
@@ -493,13 +531,13 @@ def train_memory_model(
             writer.flush()
             print(
                 f"Epoch {current_epoch:03d} | Train NLL: {train_loss:.4f} | "
-                f"Val NLL: {val_loss:.4f} | Max π: {max_pi:.3f} | σ: {mean_sigma:.3f}"
+                f"Val NLL: {val_loss:.4f} | SS: {current_ss_prob:.2f} | "
+                f"Max π: {max_pi:.3f} | σ: {mean_sigma:.3f}"
             )
 
     except KeyboardInterrupt:
         print(f"\nTraining manually paused at epoch {current_epoch}. Saving current state...")
 
-    # Save latest checkpoint and React evolution archive
     save_mdnrnn_checkpoint(
         model=model,
         optimizer=optimizer,
@@ -525,38 +563,22 @@ def sample_from_mdn(
     sigma: torch.Tensor,
     temperature: float = 1.0,
 ) -> torch.Tensor:
-    """
-    Samples a single next latent state z_{t+1} from the final time step of the MDN output.
-
-    Temperature (tau) controls stochasticity (following Ha & Schmidhuber, 2018):
-    - tau -> 0.0: Deterministic mode selection (argmax over pi, zero sampling noise).
-    - tau = 1.0: Unmodified learned probability distribution.
-    - tau > 1.0: Flattens component weights and scales variance by sqrt(tau) for higher diversity.
-    """
-    # Extract parameters at the last sequence step: (Batch=0, SeqLen=-1)
-    pi_last = pi[0, -1, :]  # (n_gaussians,)
-    mu_last = mu[0, -1, :, :]  # (n_gaussians, z_dim)
-    sigma_last = sigma[0, -1, :, :]  # (n_gaussians, z_dim)
+    """Samples a single next latent state z_{t+1} from the final time step of the MDN output."""
+    pi_last = pi[0, -1, :]
+    mu_last = mu[0, -1, :, :]
+    sigma_last = sigma[0, -1, :, :]
 
     if temperature > 0.0:
-        # 1. Scale log-probabilities by temperature before re-normalizing with softmax
         pi_probs = torch.softmax(torch.log(pi_last + 1e-8) / temperature, dim=0)
-
-        # 2. Sample which Gaussian mode k to use
         chosen_idx = int(D.Categorical(probs=pi_probs).sample().item())
-
-        # 3. Extract mean and temperature-scaled standard deviation of the chosen Gaussian
         chosen_mu = mu_last[chosen_idx]
         chosen_sigma = sigma_last[chosen_idx] * (temperature**0.5)
-
-        # 4. Draw a latent sample z ~ N(mu_k, sqrt(tau) * sigma_k)
         z_sampled = D.Normal(chosen_mu, chosen_sigma).sample()
     else:
-        # Purely deterministic: pick the most probable Gaussian component's mean
         chosen_idx = int(torch.argmax(pi_last).item())
         z_sampled = mu_last[chosen_idx]
 
-    return z_sampled.unsqueeze(0)  # Shape: (1, z_dim)
+    return z_sampled.unsqueeze(0)
 
 
 def dream_rollout(
@@ -565,34 +587,19 @@ def dream_rollout(
     actions: torch.Tensor,
     temperature: float = 1.0,
 ) -> torch.Tensor:
-    """
-    Runs the MDN-RNN autoregressively in closed-loop "dream mode"
-    (open-loop w.r.t. real environment).
-
-    Starting from `z_seed`, each predicted state z_{t+1} is fed directly back as the input
-    for step t+1 without consulting ground-truth observations.
-
-    Args:
-        z_seed: Initial latent state of shape (1, z_dim).
-        actions: Planned action sequence of shape (1, horizon, action_dim).
-        temperature: Sampling temperature tau.
-
-    Returns:
-        Predicted latent trajectory of shape (horizon, z_dim).
-    """
+    """Runs the MDN-RNN autoregressively in closed-loop "dream mode"."""
     rnn.eval()
     horizon = actions.size(1)
     hidden: tuple[torch.Tensor, torch.Tensor] | None = None
-    current_z = z_seed.unsqueeze(1)  # (1, 1, z_dim)
+    current_z = z_seed.unsqueeze(1)
     dreamed_zs: list[torch.Tensor] = []
 
     with torch.no_grad():
         for t in range(horizon):
-            current_action = actions[:, t : t + 1, :]  # (1, 1, action_dim)
+            current_action = actions[:, t : t + 1, :]
             pi, mu, sigma, hidden = rnn(current_z, current_action, hidden)
-            next_z = sample_from_mdn(pi, mu, sigma, temperature=temperature)  # (1, z_dim)
+            next_z = sample_from_mdn(pi, mu, sigma, temperature=temperature)
             dreamed_zs.append(next_z.squeeze(0))
-            # Feed the hallucinated state back into the next recurrent step
             current_z = next_z.unsqueeze(1)
 
     return torch.stack(dreamed_zs, dim=0)
@@ -610,25 +617,18 @@ def plot_dream_comparison(
     vae.eval()
     rnn.eval()
 
-    # 1. Fetch a sequence and add batch dimension: (1, SeqLen, z_dim + action_dim)
     batch_inputs, batch_targets = dataset[idx]
     batch_inputs = batch_inputs.unsqueeze(0).to(device)
     z_input = batch_inputs[:, :, : rnn.z_dim]
     action_input = batch_inputs[:, :, rnn.z_dim :]
-
-    # Ground-truth latent vector for the step immediately following the sequence
     real_next_z = batch_targets[-1].unsqueeze(0).to(device)
 
     with torch.no_grad():
-        # 2. Predict next-step Gaussian mixture parameters and sample z_{t+1}
         pi, mu, sigma, _ = rnn(z_input, action_input)
         predicted_z = sample_from_mdn(pi, mu, sigma, temperature)
-
-        # 3. Decode both latent vectors back into 64x64 RGB pixel space via the frozen VAE
         real_img_tensor = vae.decode(real_next_z)  # type: ignore[operator]
         pred_img_tensor = vae.decode(predicted_z)  # type: ignore[operator]
 
-    # Convert (1, C, H, W) tensors to (H, W, C) NumPy arrays for Matplotlib
     real_img = real_img_tensor.squeeze(0).cpu().permute(1, 2, 0).numpy()
     pred_img = pred_img_tensor.squeeze(0).cpu().permute(1, 2, 0).numpy()
 
@@ -656,8 +656,7 @@ def plot_dream_rollout(
     horizon: int = 8,
     temperature: float = 0.5,
 ) -> Figure:
-    """Visualizes a multi-step autoregressive rollout
-    (top: Ground Truth, bottom: MDN-RNN Rollout)."""
+    """Visualizes a multi-step autoregressive rollout."""
     vae.eval()
     rnn.eval()
 
@@ -665,7 +664,6 @@ def plot_dream_rollout(
     seq_len = batch_inputs.size(0)
     horizon = min(horizon, seq_len - 1)
 
-    # Seed the rollout with the initial latent state z_0 and the sequence of ground-truth actions
     z_seed = batch_inputs[0, : rnn.z_dim].unsqueeze(0).to(device)
     actions = batch_inputs[:horizon, rnn.z_dim :].unsqueeze(0).to(device)
     real_zs = batch_targets[:horizon].to(device)
@@ -694,12 +692,7 @@ def plot_dream_rollout(
 
 
 class _MDNRNNStepInference(nn.Module):
-    """
-    ONNX export wrapper for single-step browser inference (SeqLen = 1).
-
-    Unpacks the LSTM hidden state tuple (h, c) into explicit flat tensor inputs and
-    outputs so `onnxruntime-web` can pass recurrent state across frames cleanly.
-    """
+    """ONNX export wrapper for single-step browser inference (SeqLen = 1)."""
 
     def __init__(self, model: MDNRNN) -> None:
         super().__init__()
@@ -712,7 +705,6 @@ class _MDNRNNStepInference(nn.Module):
         h_in: torch.Tensor,
         c_in: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Expand (1, dim) -> (1, 1, dim) for batch_first=True LSTM, then squeeze SeqLen back out
         pi, mu, sigma, (h_out, c_out) = self.model(
             z.unsqueeze(1),
             action.unsqueeze(1),
@@ -734,7 +726,6 @@ def export_mdnrnn_assets(
 
     wrapper = _MDNRNNStepInference(model).to(device).eval()
 
-    # Dummy tensors matching single-step browser inference shapes
     dummy_z = torch.randn(1, model.z_dim, device=device)
     dummy_action = torch.randn(1, model.action_dim, device=device)
     dummy_h = torch.zeros(1, 1, model.hidden_dim, device=device)
@@ -751,7 +742,6 @@ def export_mdnrnn_assets(
         output_names=["pi", "mu", "sigma", "h_out", "c_out"],
     )
 
-    # Merge any external `.onnx.data` weight shards into a single standalone `.onnx` file
     data_path = f"{onnx_path}.data"
     if os.path.exists(data_path):
         print(f"Merging external weights into {os.path.basename(onnx_path)}...")
@@ -766,7 +756,6 @@ def export_mdnrnn_assets(
         "n_gaussians": model.n_gaussians,
     }
     if history is not None:
-        # Exclude image arrays (`dream_rollouts`) and ensure all scalar series are Python floats
         meta["history"] = {
             k: [float(x) for x in v] for k, v in history.items() if k != "dream_rollouts"
         }
