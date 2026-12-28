@@ -446,8 +446,9 @@ def train_memory_model(
     vae: nn.Module | None = None,
     val_dataset: Dataset | None = None,
     evolution_horizon: int = 8,
-    noise_std: float = 0.05,
-    max_ss_prob: float = 0.30,
+    noise_std: float = 0.02,
+    max_ss_prob: float = 0.25,
+    ss_warmup_epochs: int = 30,
 ) -> dict[str, list[Any]]:
     """
     Executes the full MDN-RNN training loop with Scheduled Sampling curriculum,
@@ -458,7 +459,6 @@ def train_memory_model(
         history.setdefault(key, default_val)
 
     start_epoch = len(history["train_loss"])
-    total_target_epochs = start_epoch + epochs_to_run
 
     track_evolution = vae is not None and val_dataset is not None
     if track_evolution:
@@ -478,8 +478,9 @@ def train_memory_model(
         for epoch_offset in range(epochs_to_run):
             current_epoch = start_epoch + epoch_offset + 1
 
-            # Linear curriculum for Scheduled Sampling: 0.0 -> max_ss_prob
-            progress = current_epoch / max(1, total_target_epochs)
+            # Ramps smoothly from 0.0 -> max_ss_prob over `ss_warmup_epochs`,
+            # then stays constant across any subsequent training calls
+            progress = current_epoch / max(1, ss_warmup_epochs)
             current_ss_prob = min(max_ss_prob, progress * max_ss_prob)
 
             train_loss, max_pi, mean_sigma = train_mdnrnn_epoch(
