@@ -93,8 +93,9 @@ class RNNDataset(Dataset):
         latent_dir: str,
         seq_len: int = 64,
         augment_reverse: bool = True,
+        files: list[Path] | None = None,
     ) -> None:
-        self.files = sorted(Path(latent_dir).glob("*.npz"))
+        self.files = files if files is not None else sorted(Path(latent_dir).glob("*.npz"))
         self.seq_len = seq_len
         self.augment_reverse = augment_reverse
         self.z_windows: list[np.ndarray] = []
