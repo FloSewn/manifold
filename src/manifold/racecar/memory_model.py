@@ -170,7 +170,7 @@ def _sample_step_batch(
     sigma: torch.Tensor,
 ) -> torch.Tensor:
     """
-    Vectorized batch sampling of z_{t+1} for a single time step 
+    Vectorized batch sampling of z_{t+1} for a single time step
     (Batch, 1, K, z_dim) -> (Batch, 1, z_dim).
     Used during Scheduled Sampling to feed predicted states back into the LSTM.
     """
